@@ -514,6 +514,7 @@ def create_narrow_phase_primitive_kernel(
     sparse_gjk_pairs: bool = False,
     hydroelastic_enabled: bool = False,
     _tetrahedron_separation: bool = False,
+    hydroelastic_required_only: bool = False,
 ):
     """
     Create a kernel for fast analytical collision detection of primitive shapes.
@@ -529,6 +530,8 @@ def create_narrow_phase_primitive_kernel(
         sparse_gjk_pairs: Preserve broad-phase pair indices in the GJK buffer.
         hydroelastic_enabled: Route hydroelastic pairs to the SDF-SDF pipeline.
         _tetrahedron_separation: Reject distant four-vertex hulls using padded local bounds.
+        hydroelastic_required_only: Route a hydroelastic pair to the SDF-SDF pipeline only if
+            one of its shapes sets :attr:`~newton.ShapeFlags.HYDROELASTIC_REQUIRED`.
 
     Returns:
         A warp kernel for primitive collision detection
@@ -536,6 +539,8 @@ def create_narrow_phase_primitive_kernel(
     _module = f"narrow_phase_primitive_{writer_func.__name__}_{speculative}_{sparse_gjk_pairs}_{hydroelastic_enabled}"
     if _tetrahedron_separation:
         _module += "_tetrahedra"
+    if hydroelastic_required_only:
+        _module += "_required"
 
     @wp.func(module=_module)
     def _check_unit_scale_sdf(
@@ -656,7 +661,11 @@ def create_narrow_phase_primitive_kernel(
             if wp.static(hydroelastic_enabled):
                 is_hydro_a = (shape_flags[shape_a] & ShapeFlags.HYDROELASTIC) != 0
                 is_hydro_b = (shape_flags[shape_b] & ShapeFlags.HYDROELASTIC) != 0
-                if is_hydro_a and is_hydro_b and shape_pairs_sdf_sdf:
+                is_hydro_pair = is_hydro_a and is_hydro_b
+                if wp.static(hydroelastic_required_only):
+                    required = (shape_flags[shape_a] | shape_flags[shape_b]) & ShapeFlags.HYDROELASTIC_REQUIRED
+                    is_hydro_pair = is_hydro_pair and required != 0
+                if is_hydro_pair and shape_pairs_sdf_sdf:
                     idx = wp.atomic_add(shape_pairs_sdf_sdf_count, 0, 1)
                     if idx < shape_pairs_sdf_sdf.shape[0]:
                         shape_pairs_sdf_sdf[idx] = wp.vec2i(shape_a, shape_b)
@@ -2908,6 +2917,7 @@ class NarrowPhase:
             sparse_gjk_pairs=self.sparse_gjk_pairs,
             hydroelastic_enabled=hydroelastic_sdf is not None,
             _tetrahedron_separation=self._tetrahedron_separation,
+            hydroelastic_required_only=hydroelastic_sdf is not None and hydroelastic_sdf._required_pairs_only,
         )
         # GJK/MPR kernel handles remaining convex-convex pairs. Only models with cooked
         # support data select the accelerated support function; other models

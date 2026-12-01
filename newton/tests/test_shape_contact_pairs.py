@@ -169,6 +169,12 @@ class TestShapeContactPairs(unittest.TestCase):
                     subset = expected[mask[expected].all(axis=1)]
                     np.testing.assert_array_equal(_sorted_pairs(data.build_pairs(mask)), subset)
                     self.assertEqual(int(data.count_pairs(mask).sum()), len(subset))
+                    incident = rng.random(size) < 0.3
+                    for shape_mask, pairs in ((None, expected), (mask, subset)):
+                        np.testing.assert_array_equal(
+                            _sorted_pairs(data.build_pairs(shape_mask, incident_mask=incident)),
+                            pairs[incident[pairs].any(axis=1)],
+                        )
 
     def test_replicated_templates(self):
         """Replay heterogeneous templates without confusing global and local filters."""

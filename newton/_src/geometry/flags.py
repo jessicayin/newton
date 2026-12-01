@@ -62,6 +62,18 @@ class ShapeFlags(IntEnum):
     HYDROELASTIC = 1 << 4
     """Indicates that the shape uses hydroelastic collision."""
 
+    HYDROELASTIC_REQUIRED = 1 << 5
+    """Indicates that the shape requires hydroelastic contact.
+
+    When any shape in a model sets this flag, a pair of hydroelastic shapes uses
+    hydroelastic contact only if at least one of the two sets it.
+
+    .. experimental::
+
+        ``ShapeFlags.HYDROELASTIC_REQUIRED`` may change without the normal
+        deprecation period.
+    """
+
 
 class MeshSignMethod(IntEnum):
     """Method used to determine the inside/outside sign of a mesh point query."""

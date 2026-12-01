@@ -1512,6 +1512,8 @@ Shape collision behavior is controlled via :class:`~ModelBuilder.ShapeConfig`:
      - Whether shape is solid or hollow. Affects inertia and SDF sign. Default: True.
    * - ``is_hydroelastic``
      - Whether the shape uses SDF-based hydroelastic contacts. Both shapes in a pair must have this enabled. See :ref:`Hydroelastic Contacts`. Default: False.
+   * - ``hydroelastic_required``
+     - Whether the shape requires hydroelastic contact. When any shape sets it, a pair of hydroelastic shapes uses hydroelastic contact only if at least one of the two sets it. See :ref:`Hydroelastic Contacts`. Default: False.
    * - ``kh``
      - Hydroelastic contact stiffness coefficient. Under the default linear
        pressure law, pressure scales with ``kh`` and penetration depth; contact
@@ -2413,6 +2415,59 @@ If runtime overflow warnings appear, increase ``buffer_fraction`` (or stage-spec
 In deterministic mode, the final iso-voxel buffer has a hard fingerprint-safe
 capacity limit that these settings cannot raise. If that limit overflows, reduce
 the SDF resolution or disable deterministic mode.
+
+Hydroelastic contact for selected shapes
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. experimental::
+
+   ``ShapeConfig.hydroelastic_required`` may change without the normal
+   deprecation period.
+
+By default every pair of hydroelastic shapes uses hydroelastic contact. To keep
+it for the shapes that need it, such as compliant pads, while the other pairs
+use ordinary contact, set ``hydroelastic_required=True`` on those shapes. When
+any shape in the model sets it, a pair of hydroelastic shapes uses hydroelastic
+contact only if at least one of the two sets it.
+
+.. testcode:: hydroelastic
+
+    builder = newton.ModelBuilder()
+    hydro = builder.ShapeConfig(is_hydroelastic=True, sdf_max_resolution=32)
+    pad = builder.ShapeConfig(is_hydroelastic=True, hydroelastic_required=True, sdf_max_resolution=32)
+
+    builder.add_shape_box(builder.add_body(), hx=0.01, hy=0.01, hz=0.01, cfg=pad)
+    builder.add_shape_box(builder.add_body(), hx=0.05, hy=0.05, hz=0.05, cfg=hydro)  # object
+    builder.add_shape_box(-1, hx=0.5, hy=0.5, hz=0.01, cfg=hydro)  # table
+
+    # pad/object and pad/table use hydroelastic contact, object/table ordinary contact.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Pair
+     - Contact
+   * - Required and required
+     - Hydroelastic
+   * - Required and hydroelastic
+     - Hydroelastic
+   * - Hydroelastic and hydroelastic
+     - Ordinary
+   * - Hydroelastic and not hydroelastic
+     - Ordinary
+
+A required shape must be hydroelastic, and so must every shape it can collide
+with; otherwise :class:`~newton.CollisionPipeline` raises ``ValueError`` at
+construction. Use collision groups or filter pairs to exclude pairs that should
+not collide. With ``include_static_kinematic_pairs=False``, pairs of two
+immovable shapes produce no contacts and are reported with a
+:class:`~newton.NewtonWarning` instead: they would use ordinary contact if one
+of the bodies became dynamic.
+
+The rule is stored in :attr:`Model.shape_flags` as
+:attr:`~newton.ShapeFlags.HYDROELASTIC_REQUIRED`, so it replicates with the
+shapes. It is read when the pipeline is constructed; rebuild the pipeline after
+changing the flags. A supplied ``narrow_phase`` is not supported.
 
 .. _Contact Material Properties:
 

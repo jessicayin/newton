@@ -1316,6 +1316,16 @@ class ModelBuilder:
             Hydroelastic collision handling only works with volumetric shapes and in particular will not work for shapes like flat meshes or cloth.
             This flag will be automatically set to False for planes and heightfields in :meth:`ModelBuilder.add_shape`.
         """
+        hydroelastic_required: bool = False
+        """Whether the shape requires hydroelastic contact. When any shape in the model sets this, a pair of
+        hydroelastic shapes uses hydroelastic contact only if at least one of the two sets it; the remaining
+        pairs use ordinary contact. Requires :attr:`is_hydroelastic` on this shape and on every shape it can
+        collide with. Defaults to False.
+
+        .. experimental::
+
+            ``hydroelastic_required`` may change without the normal deprecation period.
+        """
         kh: float = 1.0e10
         """Hydroelastic contact stiffness coefficient [N/m^3].
 
@@ -1522,6 +1532,7 @@ class ModelBuilder:
             shape_flags |= ShapeFlags.COLLIDE_PARTICLES if self.has_particle_collision else 0
             shape_flags |= ShapeFlags.SITE if self.is_site else 0
             shape_flags |= ShapeFlags.HYDROELASTIC if self.is_hydroelastic else 0
+            shape_flags |= ShapeFlags.HYDROELASTIC_REQUIRED if self.hydroelastic_required else 0
             return shape_flags
 
         @flags.setter
@@ -1530,6 +1541,7 @@ class ModelBuilder:
 
             self.is_visible = bool(value & ShapeFlags.VISIBLE)
             self.is_hydroelastic = bool(value & ShapeFlags.HYDROELASTIC)
+            self.hydroelastic_required = bool(value & ShapeFlags.HYDROELASTIC_REQUIRED)
 
             # Check if SITE flag is being set
             is_site_flag = bool(value & ShapeFlags.SITE)
@@ -10088,9 +10100,8 @@ class ModelBuilder:
         # Get flags and clear HYDROELASTIC for unsupported shape types (PLANE, HFIELD)
         shape_flags = cfg.flags
         if (shape_flags & ShapeFlags.HYDROELASTIC) and (type == GeoType.PLANE or type == GeoType.HFIELD):
-            shape_flags &= (
-                ~ShapeFlags.HYDROELASTIC
-            )  # Falling back to mesh/primitive collisions for plane and hfield shapes
+            # Falling back to mesh/primitive collisions for plane and hfield shapes
+            shape_flags &= ~(ShapeFlags.HYDROELASTIC | ShapeFlags.HYDROELASTIC_REQUIRED)
 
         resolved_color = ModelBuilder._coerce_shape_color(color)
         if resolved_color is None and src is not None:

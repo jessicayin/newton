@@ -351,9 +351,30 @@ class _ShapeContactPairs:
         count += self._write_pair_ranges(output[count:], first, second, np.where(groups < 0, right, body_right), right)
         return count
 
-    def build_pairs(self, shape_mask: np.ndarray | None = None) -> np.ndarray:
-        """Build only the requested pairs, reusing homogeneous world templates."""
-        counts = self.counts if shape_mask is None else self.count_pairs(shape_mask)
+    def build_pairs(
+        self, shape_mask: np.ndarray | None = None, *, incident_mask: np.ndarray | None = None
+    ) -> np.ndarray:
+        """Build only the requested pairs, reusing homogeneous world templates.
+
+        ``shape_mask`` selects pairs whose two shapes are selected. ``incident_mask``
+        further keeps only pairs with at least one shape in it.
+        """
+        if incident_mask is None:
+            counts = self.counts if shape_mask is None else self.count_pairs(shape_mask)
+        else:
+            counts = self.count_pairs(
+                shape_mask, categories=incident_mask.astype(np.int32), weights=np.array([[0, 1], [1, 1]])
+            )
+
+        def write_pairs(output, first, second, *, triangular=False):
+            if incident_mask is None:
+                return self._write_pairs(output, first, second, triangular=triangular)
+            first_in, second_in = first[incident_mask[first]], second[incident_mask[second]]
+            count = self._write_pairs(output, first_in, second[~incident_mask[second]])
+            if not triangular:
+                count += self._write_pairs(output[count:], first[~incident_mask[first]], second_in)
+            return count + self._write_pairs(output[count:], first_in, second_in, triangular=triangular)
+
         pairs = np.empty((int(counts.sum()), 2), dtype=np.int32)
         if not len(pairs):
             return pairs
@@ -369,7 +390,7 @@ class _ShapeContactPairs:
         global_bodies = np.unique(self.shape_body[globals_])
         global_bodies = global_bodies[global_bodies >= 0]
 
-        written = self._write_pairs(pairs[: counts[0]], globals_, globals_, triangular=True) if counts[0] else 0
+        written = write_pairs(pairs[: counts[0]], globals_, globals_, triangular=True) if counts[0] else 0
         if written == len(pairs):
             return pairs
         # Normalize all world signatures together. Per-world NumPy operations
@@ -419,13 +440,17 @@ class _ShapeContactPairs:
             filter_key = b""
             if world in filters_by_world:
                 filter_key = filters_by_world[world].tobytes()
-            key = (layout[local].tobytes(), filter_key)
+            key = (
+                layout[local].tobytes(),
+                filter_key,
+                None if incident_mask is None else incident_mask[local].tobytes(),
+            )
             count = int(counts[world + 1])
             template = templates.get(key)
             if template is None:
                 target = pairs[written : written + count]
-                global_count = self._write_pairs(target, globals_, local)
-                local_count = self._write_pairs(target[global_count:], local, local, triangular=True)
+                global_count = write_pairs(target, globals_, local)
+                local_count = write_pairs(target[global_count:], local, local, triangular=True)
                 if global_count + local_count != count:
                     raise RuntimeError("Shape contact-pair count disagrees with enumeration")
                 template = (start, target)

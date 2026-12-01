@@ -41,6 +41,7 @@ from newton._src.core.types import MAXVAL, Devicelike
 
 from ..exceptions import NewtonWarning
 from ..sim.builder import ShapeFlags
+from ..sim.enums import BodyFlags
 from ..sim.model import Model
 from ..sim.shape_contact_pairs import _shape_contact_pair_broad_phase_topology, _shape_contact_pairs_for_mask
 from .collision_core import sat_box_intersection
@@ -354,6 +355,73 @@ def mc_calc_face_texture(
     return force_area, geometric_area, normal, center, adjusted_sdf, pair_separation, face_verts
 
 
+def _required_hydroelastic_pairs(
+    model: Model,
+    is_hydroelastic: np.ndarray,
+    required: np.ndarray,
+    shape_pairs: wp.array[wp.vec2i] | None,
+    include_static_kinematic_pairs: bool,
+) -> np.ndarray:
+    """Return the pairs that use hydroelastic contact when shapes set ``HYDROELASTIC_REQUIRED``.
+
+    Args:
+        model: The simulation model.
+        is_hydroelastic: Shapes with :attr:`~newton.ShapeFlags.HYDROELASTIC`, shape [shape_count].
+        required: Shapes with :attr:`~newton.ShapeFlags.HYDROELASTIC_REQUIRED`, shape [shape_count].
+        shape_pairs: Explicit candidate pairs, or None to use the pairs NXN and SAP can emit.
+        include_static_kinematic_pairs: Whether the pipeline generates contacts
+            between static and kinematic shapes.
+
+    Returns:
+        Pairs of hydroelastic shapes with at least one required shape, shape [pair_count, 2].
+
+    Raises:
+        ValueError: If a required shape is not hydroelastic or can collide with a shape that is not.
+    """
+    if np.any(required & ~is_hydroelastic):
+        shape = int(np.flatnonzero(required & ~is_hydroelastic)[0])
+        raise ValueError(
+            f"Shape {model.shape_label[shape]!r} sets hydroelastic_required but is not hydroelastic. "
+            "Set is_hydroelastic on it as well."
+        )
+    if shape_pairs is None:
+        pairs = _shape_contact_pair_broad_phase_topology(model).build_pairs(incident_mask=required)
+    else:
+        pairs = shape_pairs.numpy().reshape((-1, 2))
+        pairs = pairs[required[pairs].any(axis=1)]
+    routed = is_hydroelastic[pairs].all(axis=1)
+    unrouted = pairs[~routed]
+    if len(unrouted):
+        # The broad phase skips pairs of two immovable shapes, so those cannot fall back to ordinary contact now.
+        shape_body = model.shape_body.numpy()
+        static = shape_body < 0
+        immovable = static.copy()
+        if not include_static_kinematic_pairs and model.body_count:
+            kinematic = (model.body_flags.numpy() & int(BodyFlags.KINEMATIC)) != 0
+            immovable[~static] = kinematic[shape_body[~static]]
+        skipped = immovable[unrouted].all(axis=1)
+        labels = model.shape_label
+        if not skipped.all():
+            shape_a, shape_b = unrouted[~skipped][0].tolist()
+            raise ValueError(
+                f"Shapes {labels[shape_a]!r} and {labels[shape_b]!r} can collide and one sets "
+                "hydroelastic_required, but the other is not hydroelastic. Set is_hydroelastic on both "
+                "or filter the pair."
+            )
+        unchecked = unrouted[~static[unrouted].all(axis=1)]
+        if len(unchecked):
+            shape_a, shape_b = unchecked[0].tolist()
+            warnings.warn(
+                f"{len(unchecked)} pair(s) of immovable shapes, for example {labels[shape_a]!r} and "
+                f"{labels[shape_b]!r}, involve a hydroelastic_required shape and a shape that is not "
+                "hydroelastic. They produce no contacts while include_static_kinematic_pairs=False, but "
+                "would use ordinary contact if one of the bodies became dynamic.",
+                NewtonWarning,
+                stacklevel=4,
+            )
+    return pairs[routed]
+
+
 class HydroelasticSDF:
     """Hydroelastic contact generation with SDF-based collision detection.
 
@@ -601,6 +669,8 @@ class HydroelasticSDF:
         self.paired_samples = paired_samples
 
         self.n_shapes = n_shapes
+        # Whether the instance is sized for pairs incident to ShapeFlags.HYDROELASTIC_REQUIRED shapes only.
+        self._required_pairs_only = False
         self.max_num_shape_pairs = num_shape_pairs
         self.total_num_tiles = total_num_tiles
         self.total_num_active_tiles = total_num_active_tiles
@@ -799,6 +869,7 @@ class HydroelasticSDF:
         deterministic: bool = False,
         *,
         shape_pairs_filtered: wp.array[wp.vec2i] | None = None,
+        include_static_kinematic_pairs: bool = True,
     ) -> HydroelasticSDF | None:
         """Create HydroelasticSDF from a model.
 
@@ -808,18 +879,30 @@ class HydroelasticSDF:
             writer_func: Optional writer function for decoding contacts.
             deterministic: Whether to enable deterministic hydroelastic kernels.
             shape_pairs_filtered: Explicit candidate pairs, when provided by the pipeline.
+            include_static_kinematic_pairs: Whether the pipeline generates contacts
+                between static and kinematic shapes.
 
         Returns:
             HydroelasticSDF instance, or None if no hydroelastic shape pairs exist.
+
+        Raises:
+            ValueError: If a shape with :attr:`~newton.ShapeFlags.HYDROELASTIC_REQUIRED`
+                is not hydroelastic or can collide with a shape that is not.
         """
         shape_flags = model.shape_flags.numpy()
 
         # Check if any shapes have hydroelastic flag.
         is_hydroelastic = (shape_flags & int(ShapeFlags.HYDROELASTIC)) != 0
-        if np.count_nonzero(is_hydroelastic) < 2:
+        required = (shape_flags & int(ShapeFlags.HYDROELASTIC_REQUIRED)) != 0
+        required_pairs_only = bool(required.any())
+        if not required_pairs_only and np.count_nonzero(is_hydroelastic) < 2:
             return None
 
-        if shape_pairs_filtered is None:
+        if required_pairs_only:
+            hydroelastic_pairs = _required_hydroelastic_pairs(
+                model, is_hydroelastic, required, shape_pairs_filtered, include_static_kinematic_pairs
+            )
+        elif shape_pairs_filtered is None:
             # NXN and SAP do not read model.shape_contact_pairs, so size from the pairs
             # they can emit. An assigned array must not shrink the buffer.
             hydroelastic_pairs = _shape_contact_pair_broad_phase_topology(model).build_pairs(is_hydroelastic)
@@ -879,7 +962,7 @@ class HydroelasticSDF:
             total_num_tiles += (tex.width - 1) * (tex.height - 1) * (tex.depth - 1)
             total_num_active_tiles += int(texture_sdf_data[sdf_idx]["num_subgrids"])
 
-        return cls(
+        hydroelastic_sdf = cls(
             num_shape_pairs=num_hydroelastic_pairs,
             total_num_tiles=total_num_tiles,
             total_num_active_tiles=total_num_active_tiles,
@@ -893,6 +976,8 @@ class HydroelasticSDF:
             deterministic=deterministic,
             paired_samples=model._sdf_texture_paired_samples,
         )
+        hydroelastic_sdf._required_pairs_only = required_pairs_only
+        return hydroelastic_sdf
 
     def get_contact_surface(self) -> ContactSurfaceData | None:
         """Get hydroelastic :class:`ContactSurfaceData` for visualization.

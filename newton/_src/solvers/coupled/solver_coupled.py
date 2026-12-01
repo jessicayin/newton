@@ -1060,7 +1060,12 @@ class SolverCoupled(SolverBase, CouplingInterface):
         if not visible:
             return
 
-        collision_mask = int(ShapeFlags.COLLIDE_SHAPES | ShapeFlags.COLLIDE_PARTICLES | ShapeFlags.HYDROELASTIC)
+        collision_mask = int(
+            ShapeFlags.COLLIDE_SHAPES
+            | ShapeFlags.COLLIDE_PARTICLES
+            | ShapeFlags.HYDROELASTIC
+            | ShapeFlags.HYDROELASTIC_REQUIRED
+        )
         hidden = [shape for shape in range(model.shape_count) if shape not in visible]
         shape_flags = view._cow_array("shape_flags")
         if hidden:

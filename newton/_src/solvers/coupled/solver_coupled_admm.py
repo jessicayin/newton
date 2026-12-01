@@ -1004,7 +1004,12 @@ class SolverCoupledADMM(SolverCoupled):
             return
 
         proxy_flag = int(BodyFlags.PROXY)
-        collision_mask = int(ShapeFlags.COLLIDE_SHAPES | ShapeFlags.COLLIDE_PARTICLES | ShapeFlags.HYDROELASTIC)
+        collision_mask = int(
+            ShapeFlags.COLLIDE_SHAPES
+            | ShapeFlags.COLLIDE_PARTICLES
+            | ShapeFlags.HYDROELASTIC
+            | ShapeFlags.HYDROELASTIC_REQUIRED
+        )
         wp.launch(
             _disable_proxy_shape_collisions_kernel,
             dim=view.shape_count,
