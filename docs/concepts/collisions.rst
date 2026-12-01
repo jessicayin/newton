@@ -1079,6 +1079,31 @@ to itself. Before collision setup these are ``None``; zero is a valid empty
 capacity. Contact-indexed :ref:`solver_observables` are sized from the
 :class:`~newton.Contacts` passed to ``solver.observables()`` instead.
 
+.. _collision-overflow:
+
+**Overflow reporting**
+
+.. experimental::
+
+   :attr:`CollisionPipeline.overflow`, :class:`CollisionPipeline.OverflowBits`,
+   :meth:`CollisionPipeline.check_capacity`, :meth:`CollisionPipeline.clear_overflow`
+   and :meth:`CollisionPipeline.decode_overflow` may change without prior notice.
+
+A buffer that fills up drops the contacts that no longer fit.
+:attr:`CollisionPipeline.overflow` records this on the device as one
+:class:`~CollisionPipeline.OverflowBits` bitmask per world, with a final entry
+for global entities. Bits stay set until :meth:`~CollisionPipeline.clear_overflow`
+clears them, so the mask also covers the steps of a replayed CUDA graph. A buffer
+shared by all worlds sets its bit in every entry. The broad-phase pair buffer,
+the rigid contact buffer and the hydroelastic buffers report here; the remaining
+narrow-phase queues do not yet.
+
+.. code-block:: python
+
+    wp.capture_launch(rollout_graph)
+    pipeline.check_capacity()  # raises and names the buffers, worlds and options
+    pipeline.clear_overflow(reset_world_mask)  # on reset; can itself be captured
+
 .. _Mesh Collisions:
 
 Mesh Collision Handling
@@ -2413,6 +2438,42 @@ If runtime overflow warnings appear, increase ``buffer_fraction`` (or stage-spec
 In deterministic mode, the final iso-voxel buffer has a hard fingerprint-safe
 capacity limit that these settings cannot raise. If that limit overflows, reduce
 the SDF resolution or disable deterministic mode.
+
+.. _hydroelastic-world-capacity:
+
+**Per-world capacity:**
+
+.. experimental::
+
+   :attr:`HydroelasticSDF.Config.per_world_capacity <geometry.HydroelasticSDF.Config.per_world_capacity>`
+   and :attr:`HydroelasticSDF.world_peak_usage <geometry.HydroelasticSDF.world_peak_usage>`
+   may change without prior notice.
+
+All worlds share the hydroelastic buffers, so one world with a dense contact
+patch can use up the capacity that other worlds need. With
+``per_world_capacity=True`` each world instead gets fixed quotas of the
+broadphase, iso-refinement and face-contact buffers. They are the default
+estimates for that world's hydroelastic shape pairs, scaled by the same
+``buffer_fraction`` and ``buffer_mult_*`` settings. A pair with one global shape
+counts toward the other shape's world, and pairs of two global shapes have a
+quota of their own. In deterministic mode the quotas must fit the hard buffer
+limits, otherwise construction raises.
+
+A world that exceeds a quota loses only its own contacts and sets
+``HYDROELASTIC_WORK`` or ``HYDROELASTIC_FACES`` in its entry of
+:attr:`CollisionPipeline.overflow` (see :ref:`overflow reporting <collision-overflow>`).
+The shape-pair buffer, the reduction hashtable and the rigid contact buffer
+remain shared. :attr:`HydroelasticSDF.world_peak_usage <geometry.HydroelasticSDF.world_peak_usage>`
+holds each world's largest demand so far as a fraction of its quota, which shows
+how far ``buffer_fraction`` can be lowered.
+
+.. code-block:: python
+
+    config = HydroelasticSDF.Config(per_world_capacity=True, buffer_fraction=0.2)
+    pipeline = newton.CollisionPipeline(model, sdf_hydroelastic_config=config)
+    pipeline.collide(state, contacts)
+    pipeline.check_capacity()
+    usage = pipeline.hydroelastic_sdf.world_peak_usage.numpy()  # (world_count + 1, 3)
 
 .. _Contact Material Properties:
 

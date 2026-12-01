@@ -6,6 +6,7 @@ from __future__ import annotations
 import dataclasses
 import warnings
 from dataclasses import dataclass
+from enum import IntFlag
 from functools import cache
 from typing import TYPE_CHECKING, Literal
 
@@ -35,6 +36,12 @@ from ..geometry.contact_reduction_body_pairs import (
 from ..geometry.contact_reduction_global import CONTACT_ID_BITS, MAX_GROUP_ID
 from ..geometry.contact_sort import ContactSorter
 from ..geometry.flags import MeshProperties, ShapeFlags
+from ..geometry.hydroelastic_capacity import (
+    OVERFLOW_HYDROELASTIC_FACES,
+    OVERFLOW_HYDROELASTIC_HASHTABLE,
+    OVERFLOW_HYDROELASTIC_PAIRS,
+    OVERFLOW_HYDROELASTIC_WORK,
+)
 from ..geometry.kernels import create_soft_contacts
 from ..geometry.narrow_phase import NarrowPhase, _PipelineNarrowPhase
 from ..geometry.sdf_hydroelastic import HydroelasticSDF
@@ -440,6 +447,37 @@ def _record_reduction_overflow(
     """Raise the contact stream's overflow flag if the reducer lost contacts; the pass start clears it."""
     if insert_failures[0] > 0 or buffer_overflows[0] > 0:
         overflow[0] = 1
+
+
+_OVERFLOW_BROAD_PHASE_PAIRS = 1 << 0
+_OVERFLOW_RIGID_CONTACTS = 1 << 1
+
+
+@wp.kernel(enable_backward=False)
+def _latch_overflow(
+    pair_count: wp.array[wp.int32],
+    pair_max: int,
+    contact_count: wp.array[wp.int32],
+    contact_max: int,
+    hydroelastic_overflow: wp.array[wp.int32],
+    overflow: wp.array[wp.int32],
+):
+    """Add this step's shared-buffer overflow bits to every world; these buffers cannot name a world."""
+    bits = hydroelastic_overflow[0]
+    if pair_count[0] > pair_max:
+        bits = bits | _OVERFLOW_BROAD_PHASE_PAIRS
+    if contact_count[0] > contact_max:
+        bits = bits | _OVERFLOW_RIGID_CONTACTS
+    if bits != 0:
+        world = wp.tid()
+        overflow[world] = overflow[world] | bits
+
+
+@wp.kernel(enable_backward=False)
+def _clear_overflow(world_mask: wp.array[wp.bool], overflow: wp.array[wp.int32]):
+    world = wp.tid()
+    if world_mask[world]:
+        overflow[world] = 0
 
 
 _EMPTY_AABB_EXTENT = wp.constant(1.0e30)
@@ -1842,6 +1880,30 @@ class CollisionPipeline:
                     )
                 object.__setattr__(self, "material_attributes", tuple(self.material_attributes))
 
+    class OverflowBits(IntFlag):
+        """Bits of the per-world :attr:`CollisionPipeline.overflow` bitmask.
+
+        Bits 2 to 4 are reserved for the remaining narrow-phase queues, which
+        do not report here yet. See :ref:`overflow reporting <collision-overflow>`.
+
+        .. experimental::
+        """
+
+        BROAD_PHASE_PAIRS = _OVERFLOW_BROAD_PHASE_PAIRS
+        """The broad phase found more candidate pairs than ``shape_pairs_max``. Set for every world."""
+        RIGID_CONTACTS = _OVERFLOW_RIGID_CONTACTS
+        """The narrow phase generated more contacts than ``rigid_contact_max``. Set for every world."""
+        HYDROELASTIC_PAIRS = OVERFLOW_HYDROELASTIC_PAIRS
+        """More hydroelastic shape pairs overlapped than the pipeline sized for. Set for every world."""
+        HYDROELASTIC_WORK = OVERFLOW_HYDROELASTIC_WORK
+        """A hydroelastic broad-phase or iso-refinement buffer overflowed. Set for the world that
+        exceeded its quota with :attr:`HydroelasticSDF.Config.per_world_capacity
+        <newton.geometry.HydroelasticSDF.Config.per_world_capacity>`, otherwise for every world."""
+        HYDROELASTIC_FACES = OVERFLOW_HYDROELASTIC_FACES
+        """The hydroelastic face-contact buffer overflowed. Attributed like :attr:`HYDROELASTIC_WORK`."""
+        HYDROELASTIC_HASHTABLE = OVERFLOW_HYDROELASTIC_HASHTABLE
+        """The hydroelastic contact-reduction hashtable was full. Set for every world."""
+
     def __init__(
         self,
         model: Model,
@@ -2636,6 +2698,12 @@ class CollisionPipeline:
             0 if self._contact_sort_split_pair_key else self._contact_sort_shape_index_bits
         )
 
+        self._overflow = wp.zeros(int(model.world_count) + 1, dtype=wp.int32, device=device)
+        self._hydroelastic_overflow = wp.zeros(1, dtype=wp.int32, device=device)
+        if self.hydroelastic_sdf is not None:
+            self.hydroelastic_sdf._bind_overflow(self._overflow)
+            self._hydroelastic_overflow = self.hydroelastic_sdf._shared_overflow
+
         self._hydro_shape_sdf_data_prepared = self.hydroelastic_sdf is not None
         if self.hydroelastic_sdf is not None:
             # Model SDF descriptors are finalized here; only shape transforms change per frame.
@@ -3177,6 +3245,87 @@ class CollisionPipeline:
         if self._contact_matcher is not None:
             self._contact_matcher.reset(world_mask)
 
+    @property
+    def overflow(self) -> wp.array[wp.int32]:
+        """Per-world bitmask of the collision buffers that overflowed, shape ``(model.world_count + 1,)``.
+
+        Each entry combines :class:`OverflowBits`; the final entry belongs to
+        global entities whose world index is ``-1``. :meth:`collide` only adds
+        bits, on the device, so the mask covers every step since the last
+        :meth:`clear_overflow`, including steps of a replayed CUDA graph.
+
+        .. experimental::
+        """
+        return self._overflow
+
+    def check_capacity(self) -> None:
+        """Raise if a collision buffer overflowed since the last :meth:`clear_overflow`.
+
+        Reads :attr:`overflow` from the device, so call it outside CUDA graph
+        capture, for example after replaying a rollout graph.
+
+        .. experimental::
+
+        Raises:
+            RuntimeError: If any world has an overflow bit set. The message
+                names the buffers, their worlds and the options that enlarge them.
+        """
+        if self.device.is_cuda and self.device.is_capturing:
+            raise RuntimeError("check_capacity() must be called outside CUDA graph capture")
+        overflow = self._overflow.numpy()
+        if not overflow.any():
+            return
+        lines = []
+        for flag, remedy in self.decode_overflow(int(np.bitwise_or.reduce(overflow))):
+            worlds = np.flatnonzero(overflow & flag)
+            worlds[worlds == len(overflow) - 1] = -1
+            shown = ", ".join(str(w) for w in worlds[:8]) + (", ..." if len(worlds) > 8 else "")
+            lines.append(f"  {flag.name} in {len(worlds)} of {len(overflow)} worlds ({shown}): {remedy}")
+        raise RuntimeError("Collision buffers overflowed and dropped contacts:\n" + "\n".join(lines))
+
+    def clear_overflow(self, world_mask: wp.array[wp.bool] | None = None) -> None:
+        """Clear :attr:`overflow` for all or selected worlds.
+
+        Runs on the device and can be captured in a CUDA graph.
+
+        .. experimental::
+
+        Args:
+            world_mask: Optional one-dimensional Warp boolean mask on the
+                model device with shape ``(model.world_count + 1,)``. The final
+                entry selects the global entry. If ``None``, clear every world.
+        """
+        world_mask = normalize_reset_world_mask(
+            world_mask,
+            world_count=int(self.model.world_count),
+            device=self.model.device,
+        )
+        if world_mask is None:
+            self._overflow.zero_()
+        else:
+            wp.launch(
+                _clear_overflow,
+                dim=self._overflow.shape[0],
+                inputs=[world_mask],
+                outputs=[self._overflow],
+                device=self.device,
+                record_tape=False,
+            )
+
+    @classmethod
+    def decode_overflow(cls, mask: int) -> tuple[tuple[CollisionPipeline.OverflowBits, str], ...]:
+        """Decode an :attr:`overflow` entry.
+
+        .. experimental::
+
+        Args:
+            mask: Combination of :class:`OverflowBits`.
+
+        Returns:
+            Each flag set in ``mask``, paired with the options that enlarge its buffer.
+        """
+        return tuple((flag, _OVERFLOW_REMEDIES[flag]) for flag in cls.OverflowBits if mask & flag)
+
     @staticmethod
     def _build_excluded_pairs(model: Model) -> wp.array[wp.vec2i] | None:
         sorted_pairs = model.shape_collision_filter_pairs_array()
@@ -3531,6 +3680,21 @@ class CollisionPipeline:
         if check_unit_scale_sdf:
             wp.copy(self._unit_scale_sdf_rescaled_host, self._unit_scale_sdf_rescaled)
 
+        wp.launch(
+            _latch_overflow,
+            dim=self._overflow.shape[0],
+            inputs=[
+                self.broad_phase_pair_count,
+                self.broad_phase_shape_pairs.shape[0],
+                contacts.rigid_contact_count,
+                contacts.rigid_contact_max,
+                self._hydroelastic_overflow,
+            ],
+            outputs=[self._overflow],
+            device=self.device,
+            record_tape=False,
+        )
+
         # The reducers' counters are reused by the next pass, so latch losses on this contact stream.
         for reducer in (self.narrow_phase.global_contact_reducer, self.narrow_phase.group_contact_reducer):
             if reducer is not None:
@@ -3791,3 +3955,21 @@ class CollisionPipeline:
         # contacts.soft_self_contact_data).
         if soft_self_contact:
             self._detect_soft_self_contact(state.particle_q, contacts)
+
+
+_OVERFLOW_REMEDIES = {
+    CollisionPipeline.OverflowBits.BROAD_PHASE_PAIRS: "increase shape_pairs_max",
+    CollisionPipeline.OverflowBits.RIGID_CONTACTS: "increase rigid_contact_max",
+    CollisionPipeline.OverflowBits.HYDROELASTIC_PAIRS: (
+        "rebuild the pipeline after changing which shapes are hydroelastic or may collide"
+    ),
+    CollisionPipeline.OverflowBits.HYDROELASTIC_WORK: (
+        "increase HydroelasticSDF.Config.buffer_fraction, buffer_mult_broad or buffer_mult_iso"
+    ),
+    CollisionPipeline.OverflowBits.HYDROELASTIC_FACES: (
+        "increase HydroelasticSDF.Config.buffer_fraction, buffer_mult_contact or contact_buffer_fraction"
+    ),
+    CollisionPipeline.OverflowBits.HYDROELASTIC_HASHTABLE: (
+        "increase HydroelasticSDF.Config.contact_reduction_hashtable_size_factor"
+    ),
+}

@@ -62,6 +62,18 @@ from .contact_reduction_hydroelastic import (
     export_hydroelastic_contact_to_buffer,
 )
 from .hashtable import hashtable_find_or_insert
+from .hydroelastic_capacity import (
+    OVERFLOW_HYDROELASTIC_FACES,
+    OVERFLOW_HYDROELASTIC_HASHTABLE,
+    OVERFLOW_HYDROELASTIC_PAIRS,
+    OVERFLOW_HYDROELASTIC_WORK,
+    STAGE_COUNT,
+    STAGE_FACES,
+    HydroelasticWorldCapacity,
+    latch_world_peak_usage,
+    limit_world_work,
+    reserve_world_capacity,
+)
 from .sdf_mc import (
     MC_DEGENERATE_N_SQ_EPS,
     MC_EDGE_VAL_DIFF_EPS,
@@ -395,6 +407,13 @@ class HydroelasticSDF:
         deterministic: Whether to make hydroelastic accumulation and contact
             allocation reproducible across runs on the same GPU architecture.
             Must be chosen at construction because it changes code generation.
+        shape_world: World index of each shape. Required with
+            ``config.per_world_capacity``.
+        world_num_tiles: ``total_num_tiles`` split by world, shape
+            ``(world_count + 1,)`` with pairs of two global shapes in the last
+            entry. Required with ``config.per_world_capacity``.
+        world_num_active_tiles: ``total_num_active_tiles`` split by world in
+            the same layout. Required with ``config.per_world_capacity``.
 
     Note:
         Instances are typically created internally when constructing a
@@ -527,6 +546,19 @@ class HydroelasticSDF:
         the pipeline; explicit penalty solvers may need smaller timesteps when enabled.
         See :ref:`hydroelastic damping <hydroelastic-contact-damping>`.
         """
+        per_world_capacity: bool = False
+        """Whether to split the hydroelastic work and face buffers into fixed per-world quotas.
+
+        Each world's quotas are the default buffer estimates for its own
+        hydroelastic shape pairs, scaled by :attr:`buffer_fraction` and the
+        ``buffer_mult_*`` multipliers. A world that exceeds a quota loses only
+        its own contacts and is reported in
+        :attr:`CollisionPipeline.overflow <newton.CollisionPipeline.overflow>`;
+        a pair with one global shape counts toward the other shape's world.
+        See :ref:`per-world hydroelastic capacity <hydroelastic-world-capacity>`.
+
+        .. experimental::
+        """
 
         def __post_init__(self):
             # NaN fails both bounds (NaN comparisons return False) and lands here too.
@@ -575,6 +607,9 @@ class HydroelasticSDF:
         *,
         shape_material_ke: wp.array[wp.float32] | None = None,
         shape_material_kd: wp.array[wp.float32] | None = None,
+        shape_world: wp.array[wp.int32] | None = None,
+        world_num_tiles: np.ndarray | None = None,
+        world_num_active_tiles: np.ndarray | None = None,
     ) -> None:
         if config is None:
             config = HydroelasticSDF.Config()
@@ -624,6 +659,17 @@ class HydroelasticSDF:
             # Bound the final refinement buffer so every generated face remains
             # below the anchor bit reserved by deterministic contact sort keys.
             iso_max_dims[3] = min(iso_max_dims[3], _MAX_DETERMINISTIC_ISO_VOXELS)
+        world_quota = None
+        if config.per_world_capacity:
+            if shape_world is None or world_num_tiles is None or world_num_active_tiles is None:
+                raise ValueError(
+                    "HydroelasticSDF.Config.per_world_capacity requires shape_world, world_num_tiles "
+                    "and world_num_active_tiles"
+                )
+            world_quota = self._world_quota(world_num_tiles, world_num_active_tiles)
+            # Each buffer holds exactly the sum of its per-world quotas.
+            self.max_num_blocks_broad = int(world_quota[:, 0].sum())
+            iso_max_dims = [int(n) for n in world_quota[:, 1:STAGE_FACES].sum(axis=0)]
         self.iso_max_dims = tuple(iso_max_dims)
         self.max_num_iso_voxels = self.iso_max_dims[3]
         # Input buffer sizes for each octree level
@@ -665,6 +711,8 @@ class HydroelasticSDF:
             if config.reduce_contacts and config.pre_prune_contacts:
                 face_contact_budget = face_contact_budget * config.contact_buffer_fraction
             self.max_num_face_contacts = max(int(face_contact_budget), 64)
+            if world_quota is not None:
+                self.max_num_face_contacts = int(world_quota[:, STAGE_FACES].sum())
             if deterministic:
                 max_det_contacts = (1 << int(CONTACT_ID_BITS)) - 1
                 # Contact IDs cannot represent a larger deterministic buffer.
@@ -672,6 +720,17 @@ class HydroelasticSDF:
                 # still catches a scene that genuinely reaches this limit.
                 self.max_num_face_contacts = min(self.max_num_face_contacts, max_det_contacts)
             self.grid_size = min(self.config.grid_size, self.max_num_face_contacts)
+
+            # Shared-buffer overflow bits of the latest launch.
+            self._shared_overflow = wp.zeros(1, dtype=wp.int32)
+            self._world_capacity = HydroelasticWorldCapacity()
+            self._world_peak_usage = None
+            if world_quota is not None:
+                self._world_capacity.shape_world = shape_world
+                self._world_capacity.quota = wp.array(world_quota, dtype=wp.int32)
+                self._world_capacity.demand = wp.zeros(world_quota.shape, dtype=wp.int64)
+                self._world_capacity.overflow = wp.zeros(world_quota.shape[0], dtype=wp.int32)
+                self._world_peak_usage = wp.zeros((world_quota.shape[0], 3), dtype=wp.float32)
 
             if self.config.output_contact_surface:
                 # stores the point and depth of the contact surface vertex
@@ -729,6 +788,7 @@ class HydroelasticSDF:
                 pressure_func=self.pressure_func,
                 mc_edge_clamp_min=self.config.mc_edge_clamp_min,
                 paired_samples=self.paired_samples,
+                per_world_capacity=world_quota is not None,
             )
 
             if self.config.reduce_contacts:
@@ -764,6 +824,78 @@ class HydroelasticSDF:
 
         self._host_warning_poll_interval = 120
         self._launch_counter = 0
+
+    def _world_quota(self, world_num_tiles: np.ndarray, world_num_active_tiles: np.ndarray) -> np.ndarray:
+        """Apply the default buffer estimates to each world, returning ``[world, stage]`` quotas."""
+        config = self.config
+        frac = float(config.buffer_fraction)
+        tiles = np.asarray(world_num_tiles, dtype=np.int64)
+        active_tiles = np.asarray(world_num_active_tiles, dtype=np.int64)
+        quota = np.zeros((len(tiles), STAGE_COUNT), dtype=np.int64)
+        quota[:, 0] = np.maximum(tiles * config.buffer_mult_broad * frac, 64)
+        for level, mult in enumerate(_ISO_REFINEMENT_MULTIPLIERS):
+            quota[:, level + 1] = np.maximum(mult * config.buffer_mult_iso * active_tiles * frac, 64)
+        # The first refinement level emits at most one block per broad-phase block.
+        quota[:, 1] = np.minimum(quota[:, 1], quota[:, 0])
+        faces = config.buffer_mult_contact * _FACE_CONTACTS_PER_ISO_VOXEL * quota[:, STAGE_FACES - 1]
+        if config.reduce_contacts and config.pre_prune_contacts:
+            faces = faces * config.contact_buffer_fraction
+        quota[:, STAGE_FACES] = np.maximum(faces, 64)
+        # Worlds without hydroelastic pairs reserve nothing.
+        quota[tiles == 0] = 0
+        if self.deterministic and (
+            quota[:, STAGE_FACES - 1].sum() > _MAX_DETERMINISTIC_ISO_VOXELS
+            or quota[:, STAGE_FACES].sum() >= 1 << int(CONTACT_ID_BITS)
+        ):
+            raise ValueError(
+                "HydroelasticSDF.Config.per_world_capacity quotas exceed the deterministic buffer limits; "
+                "lower buffer_fraction or disable deterministic mode."
+            )
+        return quota
+
+    @property
+    def world_peak_usage(self) -> wp.array2d[wp.float32] | None:
+        """Largest demand of each world so far as a fraction of its quota.
+
+        Shape ``(world_count + 1, 3)``, or ``None`` without
+        :attr:`Config.per_world_capacity`. The final row holds pairs of two
+        global shapes. The columns are the broad-phase blocks, the
+        iso-refinement buffers and the contact faces, which scale with
+        ``buffer_mult_broad``, ``buffer_mult_iso`` and ``buffer_mult_contact``;
+        :attr:`Config.buffer_fraction` scales all three. A value above one
+        means that the world dropped work, and the stages after a dropped one
+        then under-report. Updated on the device by every launch; call
+        ``zero_()`` on the array to restart the measurement.
+
+        .. experimental::
+        """
+        return self._world_peak_usage
+
+    def _bind_overflow(self, overflow: wp.array[wp.int32]) -> None:
+        """Report per-world overflow in ``overflow``, shape ``(world_count + 1,)``."""
+        if self._world_peak_usage is not None:
+            self._world_capacity.overflow = overflow
+
+    def _limit_world_work(
+        self,
+        stage: int,
+        active: wp.array[wp.int32],
+        counts: wp.array[wp.int32],
+        records: wp.array[wp.vec3ui],
+        masks: wp.array[wp.uint8],
+    ) -> None:
+        """Apply the per-world quotas to a stage's output counts before they are scanned."""
+        if self._world_peak_usage is None:
+            return
+        grid_size = min(self.grid_size, counts.shape[0])
+        wp.launch(
+            limit_world_work,
+            dim=grid_size,
+            inputs=[grid_size, stage, active, self.normalized_shape_pairs, records, self._world_capacity],
+            outputs=[counts, masks],
+            device=self.device,
+            record_tape=False,
+        )
 
     def _prepare_shape_sdf_data(
         self, texture_sdf_data: wp.array[TextureSDFData], shape_sdf_index: wp.array[wp.int32]
@@ -864,6 +996,9 @@ class HydroelasticSDF:
         total_num_tiles = 0
         total_num_active_tiles = 0
         shape_types = model.shape_type.numpy()
+        shape_world = model.shape_world.numpy()
+        world_num_tiles = np.zeros(model.world_count + 1, dtype=np.int64)
+        world_num_active_tiles = np.zeros(model.world_count + 1, dtype=np.int64)
         for shape_a, shape_b in hydroelastic_pairs:
             sdf_idx_a = int(shape_sdf_index[shape_a])
             sdf_idx_b = int(shape_sdf_index[shape_b])
@@ -876,8 +1011,14 @@ class HydroelasticSDF:
             if texture_sdf_data[sdf_idx_b]["voxel_radius"] > texture_sdf_data[sdf_idx_a]["voxel_radius"]:
                 sdf_idx = sdf_idx_a
             tex = coarse_textures[sdf_idx]
-            total_num_tiles += (tex.width - 1) * (tex.height - 1) * (tex.depth - 1)
-            total_num_active_tiles += int(texture_sdf_data[sdf_idx]["num_subgrids"])
+            num_tiles = (tex.width - 1) * (tex.height - 1) * (tex.depth - 1)
+            num_active_tiles = int(texture_sdf_data[sdf_idx]["num_subgrids"])
+            total_num_tiles += num_tiles
+            total_num_active_tiles += num_active_tiles
+            # World -1 of a global-global pair selects the final entry.
+            world = max(shape_world[shape_a], shape_world[shape_b])
+            world_num_tiles[world] += num_tiles
+            world_num_active_tiles[world] += num_active_tiles
 
         return cls(
             num_shape_pairs=num_hydroelastic_pairs,
@@ -892,6 +1033,9 @@ class HydroelasticSDF:
             writer_func=writer_func,
             deterministic=deterministic,
             paired_samples=model._sdf_texture_paired_samples,
+            shape_world=model.shape_world,
+            world_num_tiles=world_num_tiles,
+            world_num_active_tiles=world_num_active_tiles,
         )
 
     def get_contact_surface(self) -> ContactSurfaceData | None:
@@ -946,6 +1090,8 @@ class HydroelasticSDF:
             writer_data: Contact data writer for output.
             shape_sdf_data_prepared: Whether finalized per-shape SDF descriptors were cached upstream.
         """
+        if self._world_peak_usage is not None:
+            self._world_capacity.demand.zero_()
         shape_sdf_data = self._shape_sdf_data
         shape_transform_inverse = self._shape_transform_inverse
         if shape_sdf_data_prepared:
@@ -1013,10 +1159,22 @@ class HydroelasticSDF:
                 writer_data.contact_count,
                 writer_data.contact_max,
                 self.contact_reduction.reducer.ht_insert_failures,
+                shape_pairs_sdf_sdf_count,
+                self.max_num_shape_pairs,
             ],
+            outputs=[self._shared_overflow],
             device=self.device,
             record_tape=False,
         )
+        if self._world_peak_usage is not None:
+            wp.launch(
+                latch_world_peak_usage,
+                dim=self._world_capacity.quota.shape,
+                inputs=[self._world_capacity],
+                outputs=[self._world_peak_usage],
+                device=self.device,
+                record_tape=False,
+            )
 
         # Poll infrequently to avoid per-step host sync overhead while still surfacing
         # dropped-contact conditions outside stdout-captured environments.
@@ -1057,6 +1215,13 @@ class HydroelasticSDF:
             record_tape=False,
         )
 
+        self._limit_world_work(
+            0,
+            shape_pairs_sdf_sdf_count,
+            self.num_blocks_per_pair,
+            self.iso_buffer_records[0],
+            self.iso_subblock_idx_scratch[0],
+        )
         scan_with_total(
             self.num_blocks_per_pair,
             self.block_start_prefix,
@@ -1153,6 +1318,13 @@ class HydroelasticSDF:
                 record_tape=False,
             )
 
+            self._limit_world_work(
+                i + 1,
+                self.iso_buffer_counts[i],
+                self.iso_buffer_num_scratch[i],
+                self.iso_buffer_records[i],
+                self.iso_subblock_idx_scratch[i],
+            )
             scan_with_total(
                 self.iso_buffer_num_scratch[i],
                 self.iso_buffer_prefix_scratch[i],
@@ -1227,6 +1399,7 @@ class HydroelasticSDF:
                 shape_gap,
                 self.max_num_iso_voxels,
                 reducer_data,
+                self._world_capacity,
                 shape_local_aabb_lower,
                 shape_local_aabb_upper,
                 shape_voxel_resolution,
@@ -1955,6 +2128,7 @@ def get_generate_contacts_kernel(
     pressure_func: Any = None,
     mc_edge_clamp_min: float = 0.02,
     paired_samples: bool = True,
+    per_world_capacity: bool = False,
 ):
     """Create kernel for hydroelastic contact generation.
 
@@ -1987,6 +2161,7 @@ def get_generate_contacts_kernel(
             interpolation parameter; see
             :attr:`HydroelasticSDF.Config.mc_edge_clamp_min`.
         paired_samples: Whether the generated kernel reads paired-X or scalar SDF texture storage.
+        per_world_capacity: Whether stored faces count toward per-world quotas.
 
     Returns:
         generate_contacts_kernel: Warp kernel for contact generation.
@@ -2015,6 +2190,7 @@ def get_generate_contacts_kernel(
         shape_gap: wp.array[wp.float32],
         max_num_iso_voxels: int,
         reducer_data: GlobalContactReducerData,
+        world_capacity: HydroelasticWorldCapacity,
         # Unused — kept for signature compatibility with prior callers
         _shape_local_aabb_lower: wp.array[wp.vec3],
         _shape_local_aabb_upper: wp.array[wp.vec3],
@@ -2175,6 +2351,9 @@ def get_generate_contacts_kernel(
                         wp.atomic_add(reducer_data.ht_insert_failures, 0, 1)
 
                 if wp.static(not pre_prune):
+                    if wp.static(per_world_capacity):
+                        if not reserve_world_capacity(pair, STAGE_FACES, 1, world_capacity):
+                            continue
                     stored_area = geometric_area
                     if pair_separation < 0.0:
                         stored_area = force_area
@@ -2265,6 +2444,10 @@ def get_generate_contacts_kernel(
                 if best_nonpen_valid == 1:
                     keep_count = keep_count + 1
 
+                if wp.static(per_world_capacity):
+                    if keep_count > 0 and not reserve_world_capacity(pair, STAGE_FACES, keep_count, world_capacity):
+                        keep_count = 0
+
                 if keep_count > 0:
                     base = wp.atomic_add(reducer_data.contact_count, 0, keep_count)
                     if base < reducer_data.capacity:
@@ -2349,9 +2532,16 @@ def verify_collision_step(
     contact_count: wp.array[int],
     max_contact_count: int,
     ht_insert_failures: wp.array[int],
+    num_shape_pairs: wp.array[int],
+    max_num_shape_pairs: int,
+    # outputs
+    shared_overflow: wp.array[wp.int32],
 ):
     # Checks if any buffer overflowed in any stage of the collision pipeline.
     has_overflow = False
+    overflow = int(0)
+    if num_shape_pairs[0] > max_num_shape_pairs:
+        overflow = overflow | OVERFLOW_HYDROELASTIC_PAIRS
     if num_broad_collide[0] > max_num_broad_collide:
         wp.printf(
             "  [hydroelastic] broad phase overflow: %d > %d. Increase buffer_fraction or buffer_mult_broad.\n",
@@ -2359,6 +2549,7 @@ def verify_collision_step(
             max_num_broad_collide,
         )
         has_overflow = True
+        overflow = overflow | OVERFLOW_HYDROELASTIC_WORK
     if num_iso_subblocks_0[0] > max_num_iso_subblocks_0:
         wp.printf(
             "  [hydroelastic] iso subblock L0 overflow: %d > %d. Increase buffer_fraction or buffer_mult_iso.\n",
@@ -2366,6 +2557,7 @@ def verify_collision_step(
             max_num_iso_subblocks_0,
         )
         has_overflow = True
+        overflow = overflow | OVERFLOW_HYDROELASTIC_WORK
     if num_iso_subblocks_1[0] > max_num_iso_subblocks_1:
         wp.printf(
             "  [hydroelastic] iso subblock L1 overflow: %d > %d. Increase buffer_fraction or buffer_mult_iso.\n",
@@ -2373,6 +2565,7 @@ def verify_collision_step(
             max_num_iso_subblocks_1,
         )
         has_overflow = True
+        overflow = overflow | OVERFLOW_HYDROELASTIC_WORK
     if num_iso_subblocks_2[0] > max_num_iso_subblocks_2:
         wp.printf(
             "  [hydroelastic] iso subblock L2 overflow: %d > %d. Increase buffer_fraction or buffer_mult_iso.\n",
@@ -2380,6 +2573,7 @@ def verify_collision_step(
             max_num_iso_subblocks_2,
         )
         has_overflow = True
+        overflow = overflow | OVERFLOW_HYDROELASTIC_WORK
     if num_iso_voxels[0] > max_num_iso_voxels:
         wp.printf(
             "  [hydroelastic] iso voxel overflow: %d > %d. Increase buffer_fraction or buffer_mult_iso.\n",
@@ -2387,6 +2581,7 @@ def verify_collision_step(
             max_num_iso_voxels,
         )
         has_overflow = True
+        overflow = overflow | OVERFLOW_HYDROELASTIC_WORK
     if face_contact_count[0] > max_face_contact_count:
         wp.printf(
             "  [hydroelastic] face contact overflow: %d > %d. Increase buffer_fraction or buffer_mult_contact.\n",
@@ -2394,6 +2589,7 @@ def verify_collision_step(
             max_face_contact_count,
         )
         has_overflow = True
+        overflow = overflow | OVERFLOW_HYDROELASTIC_FACES
     if contact_count[0] > max_contact_count:
         wp.printf(
             "  [hydroelastic] rigid contact output overflow: %d > %d. Increase rigid_contact_max.\n",
@@ -2408,6 +2604,9 @@ def verify_collision_step(
             ht_insert_failures[0],
         )
         has_overflow = True
+        overflow = overflow | OVERFLOW_HYDROELASTIC_HASHTABLE
+
+    shared_overflow[0] = overflow
 
     if has_overflow:
         wp.printf(

@@ -8218,5 +8218,46 @@ add_function_test(
 )
 
 
+def test_overflow_reporting(test, device):
+    """Shared-buffer overflow is latched for every world until its entry is cleared."""
+    world = newton.ModelBuilder()
+    for x in (0.0, 0.15, 0.3):
+        body = world.add_body(xform=wp.transform(wp.vec3(x, 0.0, 0.0)))
+        world.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    builder = newton.ModelBuilder()
+    builder.replicate(world, 2)
+    model = builder.finalize(device=device)
+    touching = model.state()
+    apart = model.state()
+    body_q = apart.body_q.numpy()
+    body_q[:, 1] = 10.0 * np.arange(len(body_q))
+    apart.body_q.assign(body_q)
+
+    bits = newton.CollisionPipeline.OverflowBits
+    world_0 = wp.array([True, False, False], dtype=wp.bool, device=device)
+    for kwargs, flag in (
+        ({"broad_phase": "nxn", "shape_pairs_max": 1}, bits.BROAD_PHASE_PAIRS),
+        ({"rigid_contact_max": 1}, bits.RIGID_CONTACTS),
+    ):
+        with test.subTest(flag=flag.name):
+            pipeline = newton.CollisionPipeline(model, verify_buffers=False, **kwargs)
+            contacts = pipeline.contacts()
+            pipeline.collide(apart, contacts)
+            pipeline.check_capacity()
+            pipeline.collide(touching, contacts)
+            pipeline.collide(apart, contacts)
+            np.testing.assert_array_equal(pipeline.overflow.numpy(), [flag] * 3)
+            test.assertEqual([decoded for decoded, _ in pipeline.decode_overflow(int(flag))], [flag])
+            with test.assertRaisesRegex(RuntimeError, flag.name):
+                pipeline.check_capacity()
+            pipeline.clear_overflow(world_0)
+            np.testing.assert_array_equal(pipeline.overflow.numpy(), [0, flag, flag])
+            pipeline.clear_overflow()
+            pipeline.check_capacity()
+
+
+add_function_test(TestCollisionPipeline, "test_overflow_reporting", test_overflow_reporting, devices=get_test_devices())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, failfast=False)
